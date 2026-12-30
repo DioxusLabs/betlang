@@ -3,6 +3,18 @@
 Baselines are informational. They are useful for spotting large regressions, but
 not part of Betlang's semver contract.
 
+## 2026-12-30 (MSQ2 Winograd vs MSQ1 on Linux x86_64)
+
+Environment:
+
+- Host: `x86_64-unknown-linux-gnu`
+- Command: `cargo bench --bench detect`
+
+| Model | Size | `detect/short` (68 B) | `detect/full_window` (4623 B) |
+|---|---:|---:|---:|
+| MSQ1 (prior) | 47,840 B | 130.90 µs | 1.4535 ms |
+| MSQ2 Winograd (current) | 46,202 B | 52.83 µs (2.48× faster) | 1.4185 ms |
+
 ## 2026-07-23
 
 Environment:

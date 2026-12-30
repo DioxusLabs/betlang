@@ -44,17 +44,21 @@ The confusion matrix uses the same labels:
 
 ## Model
 
-The embedded model is `assets/magika/source-student-q4.bin`, a 47,840-byte
-weights-only MSQ1 payload with SHA-256:
+The embedded model is `assets/magika/source-student-q4.bin`, a 46,202-byte
+weights-only MSQ2 payload with SHA-256:
 
 ```text
-8493d2d3757572c8661141e414b1c0755aa08d4c4e5382dfbbc6b73b02d89083
+7c87fe3eb3677dbd8a4847389de7a6bc3d331d5206ba58ade1bae3e7142368db
 ```
 
-Architecture: `wordseq-b1024-k3-m2048-tiny-3conv-hidden`, tokenizer version 3.
-On the held-out filesystem-label test split it reaches
-`test_fs_accuracy=0.942353` with `macro_recall=0.939690`. Probabilities are
-calibrated: ambiguous inputs report split scores instead of a confident label.
+Architecture: `msq2-bit2-monarch-engram-wino` (2-bit-plane `{-3,-1,+1,+3}`
+weights, hashed bigram Engram memory, Winograd F(4,3) `k=3` stem, 3×
+RMSNorm + depthwise conv + Monarch-2b SwiGLU blocks, and attentive pooling),
+tokenizer version 3. On the 48-language held-out test split (17,898 files,
+repo-disjoint) it reaches `test_fs_accuracy=0.9265`, `macro_recall=0.9244`,
+and `test_teacher_parity=0.9504` (+2.92% accuracy and +3.74% teacher parity
+over MSQ1 retrained on the same corpus). Probabilities are calibrated:
+ambiguous inputs report split scores instead of a confident label.
 
 See [MODEL_CARD.md](MODEL_CARD.md) for the training and evaluation summary.
 
