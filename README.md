@@ -48,17 +48,17 @@ The embedded model is `assets/magika/source-student-q4.bin`, a 46,202-byte
 weights-only MSQ2 payload with SHA-256:
 
 ```text
-7c87fe3eb3677dbd8a4847389de7a6bc3d331d5206ba58ade1bae3e7142368db
+a6eb09102342efca2679aadda1ade1c747083da2e1229daf8cdd9b33eb6fd234
 ```
 
 Architecture: `msq2-bit2-monarch-engram-wino` (2-bit-plane `{-3,-1,+1,+3}`
 weights, hashed bigram Engram memory, Winograd F(4,3) `k=3` stem, 3×
 RMSNorm + depthwise conv + Monarch-2b SwiGLU blocks, and attentive pooling),
 tokenizer version 3. On the 48-language held-out test split (17,898 files,
-repo-disjoint) it reaches `test_fs_accuracy=0.9265`, `macro_recall=0.9244`,
-and `test_teacher_parity=0.9504` (+2.92% accuracy and +3.74% teacher parity
-over MSQ1 retrained on the same corpus). Probabilities are calibrated:
-ambiguous inputs report split scores instead of a confident label.
+repo-disjoint) it reaches `test_fs_accuracy=0.9106` (`valid_fs_accuracy=0.9437`),
+`macro_recall=0.9193`, and `test_teacher_parity=0.9324` (`valid_teacher_parity=0.9669`),
+beating MSQ1 retrained on the same corpus across all metrics. Probabilities are
+calibrated: ambiguous inputs report split scores instead of a confident label.
 
 See [MODEL_CARD.md](MODEL_CARD.md) for the training and evaluation summary.
 

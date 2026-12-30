@@ -225,16 +225,25 @@ fn commented_yaml_sequence_ranks_yaml_and_markdown_first() {
 /// second without near-certain confidence in either.
 #[test]
 fn bare_dash_list_stays_uncertain_between_yaml_and_markdown() {
-    let detection = crate::detect("- first\n- second\n- third\n- fourth\n- fifth");
-    let top: Vec<(f32, Language)> = detection.top_languages().take(2).collect();
-    let languages = [top[0].1, top[1].1];
+    for sample in [
+        "- first\n- second\n- third\n- fourth\n- fifth",
+        "- one\n- two\n- three\n- four\n- five\n",
+        "- apple\n- banana\n- cherry\n- date\n",
+    ] {
+        let detection = crate::detect(sample);
+        let top: Vec<(f32, Language)> = detection.top_languages().take(2).collect();
+        let languages = [top[0].1, top[1].1];
 
-    assert!(languages.contains(&Language::Yaml), "{top:?}");
-    assert!(languages.contains(&Language::Markdown), "{top:?}");
-    assert!(
-        top[0].0 < 0.9,
-        "top prediction should stay uncertain: {top:?}"
-    );
+        assert!(languages.contains(&Language::Yaml), "{sample:?}: {top:?}");
+        assert!(
+            languages.contains(&Language::Markdown),
+            "{sample:?}: {top:?}"
+        );
+        assert!(
+            top[0].0 < 0.9,
+            "top prediction should stay uncertain for {sample:?}: {top:?}"
+        );
+    }
 }
 
 #[test]

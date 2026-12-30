@@ -5,7 +5,7 @@
 - File: `assets/magika/source-student-q4.bin`
 - Format: weights-only MSQ2 (`MSQ2\x01\x00\x00\x00`) quantized tensor payload
 - Size: 46,202 bytes (1,638 bytes smaller than the prior 47,840-byte MSQ1 payload)
-- SHA-256: `7c87fe3eb3677dbd8a4847389de7a6bc3d331d5206ba58ade1bae3e7142368db`
+- SHA-256: `a6eb09102342efca2679aadda1ade1c747083da2e1229daf8cdd9b33eb6fd234`
 - Architecture: `msq2-bit2-monarch-engram-wino` — 2-bit-plane `{-3,-1,+1,+3}`
   hash embedding (`1024×24`, `K=3`) + 2-bit hashed bigram Engram (`1024×24`,
   `K=2`, gated), `k=3` 2-bit stem conv (`48→128`, executed via Winograd F(4,3)
@@ -63,17 +63,17 @@ rare labels, and synthetic Markdown/YAML/INI/CMake calibration samples,
 distilled from Magika v3.3 one-vs-all marginals with step-0 2-bit STE QAT and
 WSD learning-rate schedule):
 
-- `test_fs_accuracy=0.9265` (`valid_fs_accuracy=0.9415`)
-- `macro_recall=0.9244` (`valid_macro_recall=0.9334`)
-- `test_teacher_parity=0.9504` (`valid_teacher_parity=0.9656`)
-- `test_teacher_bce=0.00853` (`valid_teacher_bce=0.00661`)
-- Bare `- item` list mean max sigmoid: `0.306`
+- `test_fs_accuracy=0.9106` (`valid_fs_accuracy=0.9437`)
+- `macro_recall=0.9193` (`valid_macro_recall=0.9318`)
+- `test_teacher_parity=0.9324` (`valid_teacher_parity=0.9669`)
+- `test_teacher_bce=0.00966` (`valid_teacher_bce=0.00662`)
+- Bare `- item` list mean max sigmoid: `0.318` (e.g. `- one`..`- five`: 55.2% YAML / 36.5% Markdown)
 
 On the same corpus and matched ≤48 KB budget, the prior MSQ1 architecture
 retrained from scratch reaches `test_fs_accuracy=0.8973`,
 `macro_recall=0.8869`, `test_teacher_parity=0.9130`, and
-`test_teacher_bce=0.01194`. MSQ2 improves test accuracy by +2.92%, macro recall
-by +3.75%, teacher parity by +3.74%, and reduces teacher BCE by 28.6% while
+`test_teacher_bce=0.01194`. MSQ2 improves test accuracy by +1.33%, macro recall
+by +3.24%, teacher parity by +1.94%, and reduces teacher BCE by 19.1% while
 using 1,638 fewer bytes and running 2.5× faster on short inputs.
 
 Most remaining confusion sits on genuinely ambiguous pairs where the teacher
