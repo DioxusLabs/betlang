@@ -5,7 +5,7 @@
 - File: `assets/magika/source-student-q4.bin`
 - Format: weights-only MSQ2 (`MSQ2\x01\x00\x00\x00`) quantized tensor payload
 - Size: 46,202 bytes (1,638 bytes smaller than the prior 47,840-byte MSQ1 payload)
-- SHA-256: `a6eb09102342efca2679aadda1ade1c747083da2e1229daf8cdd9b33eb6fd234`
+- SHA-256: `84faf9bddfd4c4be469a1d10c6e3a353518e17f41be008daa9b5c31536c923ed`
 - Architecture: `msq2-bit2-monarch-engram-wino` — 2-bit-plane `{-3,-1,+1,+3}`
   hash embedding (`1024×24`, `K=3`) + 2-bit hashed bigram Engram (`1024×24`,
   `K=2`, gated), `k=3` 2-bit stem conv (`48→128`, executed via Winograd F(4,3)
@@ -57,24 +57,23 @@ derived from the training corpus and Magika teacher.
 
 ## Evaluation
 
-Held-out repo-disjoint 48-language test split (69,513 train / 11,109 valid /
-17,898 test files from `bigcode/the-stack-smol-xl`, public GitHub repos for
-rare labels, and synthetic Markdown/YAML/INI/CMake calibration samples,
-distilled from Magika v3.3 one-vs-all marginals with step-0 2-bit STE QAT and
-WSD learning-rate schedule):
+Held-out repo-disjoint 48-language test split (223,951 train / 11,109 valid /
+17,898 test files from `bigcode/the-stack-smol-xl`, strictly repo-disjoint
+public GitHub repos for rare/absent labels, and synthetic Markdown/YAML/INI/CMake
+calibration samples, distilled from Magika v3.3 + a 1.2M FP32 `MSQ2Parent`
+teacher with step-0 2-bit STE QAT and WSD learning-rate schedule):
 
-- `test_fs_accuracy=0.9106` (`valid_fs_accuracy=0.9437`)
-- `macro_recall=0.9193` (`valid_macro_recall=0.9318`)
-- `test_teacher_parity=0.9324` (`valid_teacher_parity=0.9669`)
-- `test_teacher_bce=0.00966` (`valid_teacher_bce=0.00662`)
-- Bare `- item` list mean max sigmoid: `0.318` (e.g. `- one`..`- five`: 55.2% YAML / 36.5% Markdown)
+- `test_fs_accuracy=0.9500` (`valid_fs_accuracy=0.9547`)
+- `macro_recall=0.9533` (`valid_macro_recall=0.9402`)
+- `test_teacher_parity=0.9624` (`valid_teacher_parity=0.9675`)
+- `test_teacher_bce=0.00703` (`valid_teacher_bce=0.00621`)
+- Bare `- item` list mean max sigmoid: `0.292`
 
-On the same corpus and matched ≤48 KB budget, the prior MSQ1 architecture
-retrained from scratch reaches `test_fs_accuracy=0.8973`,
-`macro_recall=0.8869`, `test_teacher_parity=0.9130`, and
-`test_teacher_bce=0.01194`. MSQ2 improves test accuracy by +1.33%, macro recall
-by +3.24%, teacher parity by +1.94%, and reduces teacher BCE by 19.1% while
-using 1,638 fewer bytes and running 2.5× faster on short inputs.
+On the exact same held-out test split, the prior shipped 47,840-byte MSQ1
+artifact scores `test_fs_accuracy=0.9421` and `test_teacher_parity=0.9494`.
+MSQ2 improves held-out test accuracy by +0.79% and teacher parity by +1.30%
+while using 1,638 fewer bytes and running 2.66× faster on short inputs (and
+8.4% faster on full-window inputs).
 
 Most remaining confusion sits on genuinely ambiguous pairs where the teacher
 also splits its probability on the confused files: `c`/`cpp`,
