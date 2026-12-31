@@ -21,7 +21,8 @@ pub use language::{Language, ParseLanguageError};
 /// ```
 #[derive(Debug)]
 pub struct Detection {
-    predictions: Vec<(f32, Language)>,
+    predictions: [(f32, Language); Language::MODEL_LABEL_COUNT],
+    len: usize,
 }
 
 impl Detection {
@@ -36,7 +37,9 @@ impl Detection {
     /// assert_eq!(detection.language(), Some(betlang::Language::Rust));
     /// ```
     pub fn language(&self) -> Option<Language> {
-        self.predictions.first().map(|(_, language)| *language)
+        self.predictions[..self.len]
+            .first()
+            .map(|(_, language)| *language)
     }
 
     /// Return detected languages sorted from most likely to least likely.
@@ -54,11 +57,21 @@ impl Detection {
     /// assert!(probability > 0.0);
     /// ```
     pub fn top_languages(&self) -> impl Iterator<Item = (f32, Language)> + '_ {
-        self.predictions.iter().copied()
+        self.predictions[..self.len].iter().copied()
     }
 
-    pub(crate) fn from_predictions(predictions: Vec<(f32, Language)>) -> Self {
-        Self { predictions }
+    pub(crate) fn empty() -> Self {
+        Self {
+            predictions: [(0.0, Language::Rust); Language::MODEL_LABEL_COUNT],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn from_array(predictions: [(f32, Language); Language::MODEL_LABEL_COUNT]) -> Self {
+        Self {
+            predictions,
+            len: Language::MODEL_LABEL_COUNT,
+        }
     }
 }
 

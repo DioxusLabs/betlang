@@ -5,9 +5,9 @@ use super::{
         read_bit2_per_col, read_bit2_with_row_scales, read_f16_array, read_f16_vec, read_f32_array,
         read_int4_with_row_scales,
     },
-    tokenizer::tokenize,
-    window::TokenWindow,
 };
+#[cfg(test)]
+use super::{tokenizer::tokenize, window::TokenWindow};
 use std::sync::OnceLock;
 
 #[derive(Debug)]
@@ -67,10 +67,15 @@ fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Box<[f32]> {
 }
 
 /// Precompute 1D Winograd F(4, 3) filter transform `U = G g` for all `(c, o)`.
-/// Layout: `[6][IN_DIM][D_MODEL]`.
+/// Layout: `[6][D_MODEL / 24][IN_DIM][24]` — packed into contiguous 3 KB (`32 × 24`) blocks
+/// for the 4×24 AVX2 GEMM micro-kernel.
 fn transform_stem_winograd(stem_weight: &[f32]) -> Box<[f32]> {
+    const BLK: usize = 24;
+    let num_blks = D_MODEL / BLK;
     let stride = IN_DIM * D_MODEL;
-    let mut u = vec![0.0f32; 6 * stride];
+    let blk_stride = IN_DIM * BLK;
+    let plane_stride = num_blks * blk_stride;
+    let mut u = vec![0.0f32; 6 * plane_stride];
     for c in 0..IN_DIM {
         for o in 0..D_MODEL {
             let idx = c * D_MODEL + o;
@@ -80,12 +85,15 @@ fn transform_stem_winograd(stem_weight: &[f32]) -> Box<[f32]> {
             let g0_p_g2 = g0 + g2;
             let g0_p_4g2 = g0 + 4.0 * g2;
             let two_g1 = 2.0 * g1;
-            u[idx] = 0.25 * g0;
-            u[stride + idx] = (-1.0 / 6.0) * (g0_p_g2 + g1);
-            u[2 * stride + idx] = (-1.0 / 6.0) * (g0_p_g2 - g1);
-            u[3 * stride + idx] = (1.0 / 24.0) * (g0_p_4g2 + two_g1);
-            u[4 * stride + idx] = (1.0 / 24.0) * (g0_p_4g2 - two_g1);
-            u[5 * stride + idx] = g2;
+            let ob = o / BLK;
+            let ol = o % BLK;
+            let dst = ob * blk_stride + c * BLK + ol;
+            u[dst] = 0.25 * g0;
+            u[plane_stride + dst] = (-1.0 / 6.0) * (g0_p_g2 + g1);
+            u[2 * plane_stride + dst] = (-1.0 / 6.0) * (g0_p_g2 - g1);
+            u[3 * plane_stride + dst] = (1.0 / 24.0) * (g0_p_4g2 + two_g1);
+            u[4 * plane_stride + dst] = (1.0 / 24.0) * (g0_p_4g2 - two_g1);
+            u[5 * plane_stride + dst] = g2;
         }
     }
     u.into_boxed_slice()
@@ -219,7 +227,8 @@ impl Model {
         MODEL.get_or_init(Self::load)
     }
 
-    pub(crate) fn tokenize_units(&self, window: &TokenWindow) -> Vec<i32> {
+    #[cfg(test)]
+    pub(crate) fn tokenize_units(&self, window: &TokenWindow<'_>) -> Vec<i32> {
         tokenize(window)
     }
 }

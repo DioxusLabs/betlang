@@ -72,8 +72,8 @@ teacher with step-0 2-bit STE QAT and WSD learning-rate schedule):
 On the exact same held-out test split, the prior shipped 47,840-byte MSQ1
 artifact scores `test_fs_accuracy=0.9421` and `test_teacher_parity=0.9494`.
 MSQ2 improves held-out test accuracy by +0.56% and teacher parity by +0.91%
-while using 52.8% fewer bytes (22,602 B vs 47,840 B) and running 4.82× faster
-on short inputs and 1.98× faster on full-window inputs.
+while using 52.8% fewer bytes (22,602 B vs 47,840 B) and running 7.07× faster
+on short inputs and 3.22× faster on full-window inputs.
 
 Most remaining confusion sits on genuinely ambiguous pairs where the teacher
 also splits its probability on the confused files: `c`/`cpp`,

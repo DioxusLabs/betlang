@@ -13,7 +13,7 @@ Environment:
 | Model | Size | `detect/short` (68 B) | `detect/full_window` (4623 B) |
 |---|---:|---:|---:|
 | MSQ1 (prior) | 47,840 B | 130.90 µs | 1.4535 ms |
-| MSQ2 Winograd (current) | 22,602 B (-52.8%) | 27.18 µs (4.82× faster) | 734.0 µs (1.98× faster) |
+| MSQ2 Winograd (current) | 22,602 B (-52.8%) | 18.52 µs (7.07× faster) | 451.4 µs (3.22× faster) |
 
 ## 2026-07-23
 

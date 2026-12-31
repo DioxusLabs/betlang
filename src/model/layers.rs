@@ -48,8 +48,42 @@ fn hash_bigram_bins(prev: u32, cur: u32) -> (usize, usize) {
     ((h0 as usize) % ENGRAM_BINS, (h1 as usize) % ENGRAM_BINS)
 }
 
+/// Embed one unit `(prev, cur)` with K=3 token hash + K=2 bigram Engram (with pre-fused gate),
+/// writing `SiLU([emb(16) | engram(16)])` into `out`.
+#[inline(always)]
+pub(crate) fn embed_one_unit_simd<S: Simd>(
+    simd: S,
+    emb_rows: &[[f32; EMB_DIM]],
+    eng_rows: &[[f32; ENGRAM_DIM]],
+    prev: u32,
+    cur: u32,
+    out: &mut [f32; IN_DIM],
+) {
+    let r0 = &emb_rows[hash_token_bin(cur, 0)];
+    let r1 = &emb_rows[hash_token_bin(cur, 1)];
+    let r2 = &emb_rows[hash_token_bin(cur, 2)];
+    for i in 0..(EMB_DIM / 8) {
+        let off = i * 8;
+        let s = f32x8::from_slice(simd, &r0[off..off + 8])
+            + f32x8::from_slice(simd, &r1[off..off + 8])
+            + f32x8::from_slice(simd, &r2[off..off + 8]);
+        silu_simd8(simd, s).store_slice(&mut out[off..off + 8]);
+    }
+
+    let (g0, g1) = hash_bigram_bins(prev, cur);
+    let e0 = &eng_rows[g0];
+    let e1 = &eng_rows[g1];
+    for i in 0..(ENGRAM_DIM / 8) {
+        let off = i * 8;
+        let s =
+            f32x8::from_slice(simd, &e0[off..off + 8]) + f32x8::from_slice(simd, &e1[off..off + 8]);
+        silu_simd8(simd, s).store_slice(&mut out[EMB_DIM + off..EMB_DIM + off + 8]);
+    }
+}
+
 /// Embed each unit with K=3 token hash + K=2 bigram Engram (with pre-fused gate),
 /// writing `SiLU([emb(16) | engram(16)])` into `dst` (length `units.len() * 32`).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn embed_units_with_engram_simd<S: Simd>(
     simd: S,
@@ -66,55 +100,35 @@ pub(crate) fn embed_units_with_engram_simd<S: Simd>(
     let mut prev: u32 = 0;
     for (&id, out) in units.iter().zip(out_rows.iter_mut()) {
         let cur = id as u32;
-        let r0 = &emb_rows[hash_token_bin(cur, 0)];
-        let r1 = &emb_rows[hash_token_bin(cur, 1)];
-        let r2 = &emb_rows[hash_token_bin(cur, 2)];
-        for i in 0..(EMB_DIM / 8) {
-            let off = i * 8;
-            let s = f32x8::from_slice(simd, &r0[off..off + 8])
-                + f32x8::from_slice(simd, &r1[off..off + 8])
-                + f32x8::from_slice(simd, &r2[off..off + 8]);
-            silu_simd8(simd, s).store_slice(&mut out[off..off + 8]);
-        }
-
-        let (g0, g1) = hash_bigram_bins(prev, cur);
-        let e0 = &eng_rows[g0];
-        let e1 = &eng_rows[g1];
-        for i in 0..(ENGRAM_DIM / 8) {
-            let off = i * 8;
-            let s = f32x8::from_slice(simd, &e0[off..off + 8])
-                + f32x8::from_slice(simd, &e1[off..off + 8]);
-            silu_simd8(simd, s).store_slice(&mut out[EMB_DIM + off..EMB_DIM + off + 8]);
-        }
+        embed_one_unit_simd(simd, emb_rows, eng_rows, prev, cur, out);
         prev = cur;
     }
 }
 
-/// 8-wide SIMD dense forward: `out = bias + input @ kernel`, where `kernel` is `[in_len, out_len]`
-/// and `out_len` is a multiple of 8.
+/// 8-wide SIMD dense forward keeping output accumulators in registers:
+/// `out = bias + input @ kernel`, where `kernel` is `[in_len, OUT]` and `OUT = CHUNKS * 8`.
 #[inline(always)]
-pub(crate) fn dense_forward_simd8<S: Simd>(
+pub(crate) fn dense_forward_simd8<const OUT: usize, const CHUNKS: usize, S: Simd>(
     simd: S,
     input: &[f32],
     kernel: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
+    bias: &[f32; OUT],
+    out: &mut [f32; OUT],
 ) {
-    let out_len = out.len();
-    debug_assert_eq!(kernel.len(), input.len() * out_len);
-    debug_assert_eq!(out_len % 8, 0);
-    out.copy_from_slice(bias);
+    debug_assert_eq!(OUT, CHUNKS * 8);
+    debug_assert_eq!(kernel.len(), input.len() * OUT);
 
-    let out_chunks = as_array_chunks_mut::<8>(out);
-    for (&x, krow) in input.iter().zip(kernel.chunks_exact(out_len)) {
-        if x == 0.0 {
-            continue;
-        }
+    let mut acc = [f32x8::splat(simd, 0.0); CHUNKS];
+    for (a, bc) in acc.iter_mut().zip(as_array_chunks::<8>(bias)) {
+        *a = f32x8::from_slice(simd, bc);
+    }
+    for (&x, krow) in input.iter().zip(as_array_chunks::<OUT>(kernel)) {
         let vx = f32x8::splat(simd, x);
-        for (oc, kc) in out_chunks.iter_mut().zip(as_array_chunks::<8>(krow)) {
-            let acc = f32x8::from_slice(simd, oc);
-            let w = f32x8::from_slice(simd, kc);
-            w.mul_add(vx, acc).store_slice(oc);
+        for (a, kc) in acc.iter_mut().zip(as_array_chunks::<8>(krow)) {
+            *a = f32x8::from_slice(simd, kc).mul_add(vx, *a);
         }
+    }
+    for (oc, a) in as_array_chunks_mut::<8>(out).iter_mut().zip(acc.iter()) {
+        a.store_slice(oc);
     }
 }

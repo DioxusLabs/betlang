@@ -58,7 +58,7 @@ tokenizer version 3. On the 48-language held-out test split (17,898 files,
 repo-disjoint) it reaches `test_fs_accuracy=0.9477` (`valid_fs_accuracy=0.9529`),
 `macro_recall=0.9367`, and `test_teacher_parity=0.9585` (`valid_teacher_parity=0.9632`),
 beating the prior 47,840-byte MSQ1 (`test_fs_accuracy=0.9421`, `test_teacher_parity=0.9494`)
-at less than half the size and 2×–4.8× faster CPU latency. Probabilities are
+at less than half the size and 3.2×–7.1× faster CPU latency. Probabilities are
 calibrated: ambiguous inputs report split scores instead of a confident label.
 
 See [MODEL_CARD.md](MODEL_CARD.md) for the training and evaluation summary.

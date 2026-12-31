@@ -22,42 +22,59 @@ mod tests;
 mod tokenizer;
 mod window;
 
-use self::{constants::CLASSES, runtime::Model, window::build_window};
+use self::{
+    constants::{CLASSES, MAX_UNITS},
+    runtime::Model,
+    tokenizer::tokenize_into,
+    window::build_window,
+};
 use crate::{Detection, Language};
+use std::cell::RefCell;
+
+thread_local! {
+    static UNIT_BUF: RefCell<[i32; MAX_UNITS]> = const { RefCell::new([0; MAX_UNITS]) };
+}
 
 pub(crate) fn detect(source: &[u8]) -> Detection {
     let Some(window) = build_window(source) else {
-        return Detection::from_predictions(Vec::new());
+        return Detection::empty();
     };
     let model = Model::get();
-    let units = model.tokenize_units(&window);
-    let logits = model.logits(&units);
+    let logits = UNIT_BUF.with(|cell| {
+        let mut units = cell.borrow_mut();
+        let len = tokenize_into(&window, &mut units);
+        model.logits(&units[..len])
+    });
     detection_from_logits(&logits)
 }
 
 fn detection_from_logits(logits: &[f32; CLASSES]) -> Detection {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max.is_finite() {
-        return Detection::from_predictions(Vec::new());
+        return Detection::empty();
     }
 
-    for &logit in logits {
+    let mut exps = [0.0f32; CLASSES];
+    let mut denominator = 0.0f32;
+    for (dst, &logit) in exps.iter_mut().zip(logits.iter()) {
         debug_assert!(logit.is_finite());
+        let e = (logit - max).exp();
+        *dst = e;
+        denominator += e;
     }
-
-    let denominator: f32 = logits.iter().map(|logit| (logit - max).exp()).sum();
     if !denominator.is_finite() || denominator == 0.0 {
-        return Detection::from_predictions(Vec::new());
+        return Detection::empty();
     }
 
     debug_assert_eq!(CLASSES, Language::MODEL_LABEL_COUNT);
-    let mut predictions = Vec::with_capacity(logits.len());
-    for (index, &logit) in logits.iter().enumerate() {
+    let inv_denom = denominator.recip();
+    let mut predictions = [(0.0f32, Language::Rust); CLASSES];
+    for (index, (&e, slot)) in exps.iter().zip(predictions.iter_mut()).enumerate() {
         let language = Language::from_model_index(index).expect("model label index");
-        let probability = (logit - max).exp() / denominator;
-        predictions.push((probability, language));
+        *slot = (e * inv_denom, language);
     }
 
-    predictions.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.slug().cmp(b.1.slug())));
-    Detection::from_predictions(predictions)
+    predictions
+        .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.slug().cmp(b.1.slug())));
+    Detection::from_array(predictions)
 }
