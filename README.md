@@ -44,22 +44,22 @@ The confusion matrix uses the same labels:
 
 ## Model
 
-The embedded model is `assets/magika/source-student-q4.bin`, a 46,202-byte
+The embedded model is `assets/magika/source-student-q4.bin`, a 22,602-byte
 weights-only MSQ2 payload with SHA-256:
 
 ```text
-84faf9bddfd4c4be469a1d10c6e3a353518e17f41be008daa9b5c31536c923ed
+31fff36d4d2b4785ed5bf4cd2caa3665d55b1de0657158d15c00a7fa90510158
 ```
 
 Architecture: `msq2-bit2-monarch-engram-wino` (2-bit-plane `{-3,-1,+1,+3}`
-weights, hashed bigram Engram memory, Winograd F(4,3) `k=3` stem, 3×
+weights, hashed bigram Engram memory, Winograd F(4,3) `k=3` stem, 2×
 RMSNorm + depthwise conv + Monarch-2b SwiGLU blocks, and attentive pooling),
 tokenizer version 3. On the 48-language held-out test split (17,898 files,
-repo-disjoint) it reaches `test_fs_accuracy=0.9500` (`valid_fs_accuracy=0.9547`),
-`macro_recall=0.9533`, and `test_teacher_parity=0.9624` (`valid_teacher_parity=0.9675`),
-beating the prior shipped MSQ1 (`test_fs_accuracy=0.9421`, `test_teacher_parity=0.9494`)
-on accuracy, size, and latency. Probabilities are calibrated: ambiguous inputs
-report split scores instead of a confident label.
+repo-disjoint) it reaches `test_fs_accuracy=0.9477` (`valid_fs_accuracy=0.9529`),
+`macro_recall=0.9367`, and `test_teacher_parity=0.9585` (`valid_teacher_parity=0.9632`),
+beating the prior 47,840-byte MSQ1 (`test_fs_accuracy=0.9421`, `test_teacher_parity=0.9494`)
+at less than half the size and 2×–4.8× faster CPU latency. Probabilities are
+calibrated: ambiguous inputs report split scores instead of a confident label.
 
 See [MODEL_CARD.md](MODEL_CARD.md) for the training and evaluation summary.
 

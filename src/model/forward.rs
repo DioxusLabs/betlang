@@ -7,7 +7,7 @@ use super::{
     },
     runtime::{Model, MonarchBlock, MonarchWeights},
 };
-use fearless_simd::{Simd, SimdBase, SimdFloat, dispatch, f32x8};
+use fearless_simd::{Simd, SimdBase, SimdFloat, dispatch, f32x4, f32x8};
 
 impl Model {
     /// Run the MSQ2 Winograd Monarch-Engram forward pass over `units` (length `1..=MAX_UNITS`).
@@ -24,11 +24,11 @@ impl Model {
     fn logits_simd<S: Simd>(&self, simd: S, units: &[i32]) -> [f32; CLASSES] {
         let len = units.len();
 
-        // 1. Token K=3 embedding (1024×24) + Bigram K=2 Engram (1024×24) + SiLU -> [len, 48]
+        // 1. Token K=3 embedding (1024×16) + Bigram K=2 Engram (512×16) + SiLU -> [len, 32]
         let mut emb_buf = vec![0.0f32; len * IN_DIM];
         embed_units_with_engram_simd(simd, &self.embedding, &self.engram, units, &mut emb_buf);
 
-        // 2. Winograd F(4, 3) Stem Conv1d(48 -> 128, k=3, pad=1) + SiLU + fused MaxPool(4) -> [l1, 128]
+        // 2. Winograd F(4, 3) Stem Conv1d(32 -> 96, k=3, pad=1) + SiLU + fused MaxPool(4) -> [l1, 96]
         let l1 = len.div_ceil(STEM_POOL);
         let mut buf_a = vec![0.0f32; l1 * D_MODEL];
         stem_winograd_f43_silu_maxpool4(
@@ -40,7 +40,7 @@ impl Model {
             &mut buf_a,
         );
 
-        // 3. Block 0 at length l1 -> MaxPool(2) -> [l2, 128]
+        // 3. Block 0 at length l1 -> MaxPool(2) -> [l2, 96]
         let mut scratch = vec![0.0f32; l1 * D_MODEL];
         run_monarch_block(simd, &self.blocks[0], &mut buf_a, &mut scratch, l1);
 
@@ -48,23 +48,12 @@ impl Model {
         let mut buf_b = vec![0.0f32; l2 * D_MODEL];
         maxpool2(simd, &buf_a, l1, &mut buf_b);
 
-        // 4. Blocks 1 and 2 at length l2
-        run_monarch_block(
-            simd,
-            &self.blocks[1],
-            &mut buf_b,
-            &mut scratch[..l2 * D_MODEL],
-            l2,
-        );
-        run_monarch_block(
-            simd,
-            &self.blocks[2],
-            &mut buf_b,
-            &mut scratch[..l2 * D_MODEL],
-            l2,
-        );
+        // 4. Remaining blocks at length l2
+        for blk in &self.blocks[1..] {
+            run_monarch_block(simd, blk, &mut buf_b, &mut scratch[..l2 * D_MODEL], l2);
+        }
 
-        // 5. Final RMSNorm + AttentivePool (Mean + Max + Attention-Weighted Mean -> 384)
+        // 5. Final RMSNorm + AttentivePool (Mean + Max + Attention-Weighted Mean -> 288)
         let pooled = norm_and_attentive_pool(
             simd,
             &mut buf_b,
@@ -74,7 +63,7 @@ impl Model {
             self.attn_bias,
         );
 
-        // 6. Dense(384 -> 96) + SiLU -> Head(96 -> 48)
+        // 6. Dense(288 -> 56) + SiLU -> Head(56 -> 48)
         let mut dense_out = [0.0f32; DENSE];
         dense_forward_simd8(
             simd,
@@ -100,9 +89,9 @@ impl Model {
     }
 }
 
-/// 1D Winograd F(4, 3) Conv1d(48 -> 128, k=3, pad=1) + SiLU + fused MaxPool(4).
+/// 1D Winograd F(4, 3) Conv1d(32 -> 96, k=3, pad=1) + SiLU + fused MaxPool(4).
 /// Each 4-output Winograd tile corresponds 1:1 to a single MaxPool(4) output row, so
-/// the unpooled `[len, 128]` tensor is never materialized in memory.
+/// the unpooled `[len, 96]` tensor is never materialized in memory.
 #[inline(always)]
 fn stem_winograd_f43_silu_maxpool4<S: Simd>(
     simd: S,
@@ -144,7 +133,7 @@ fn stem_winograd_f43_silu_maxpool4<S: Simd>(
         let d4 = get(t0i + 3);
         let d5 = get(t0i + 4);
 
-        // Input transform: v = B^T d (6 chunks of 8 = 48 channels).
+        // Input transform: v = B^T d (4 chunks of 8 = 32 channels).
         for ch in 0..(IN_DIM / 8) {
             let off = ch * 8;
             let vd0 = f32x8::from_slice(simd, &d0[off..off + 8]);
@@ -225,7 +214,7 @@ fn stem_winograd_f43_silu_maxpool4<S: Simd>(
     }
 }
 
-/// Stride-2 MaxPool over `[len, 128]` -> `[ceil(len/2), 128]`.
+/// Stride-2 MaxPool over `[len, D_MODEL]` -> `[ceil(len/2), D_MODEL]`.
 #[inline(always)]
 fn maxpool2<S: Simd>(simd: S, input: &[f32], len: usize, out: &mut [f32]) {
     let in_rows = as_array_chunks::<D_MODEL>(input);
@@ -251,7 +240,7 @@ fn maxpool2<S: Simd>(simd: S, input: &[f32], len: usize, out: &mut [f32]) {
     }
 }
 
-/// RMSNorm one 128-dim vector using `f32x8`.
+/// RMSNorm one `D_MODEL`-dim vector using `f32x8`.
 #[inline(always)]
 fn rms_norm_128<S: Simd>(
     simd: S,
@@ -281,7 +270,7 @@ fn rms_norm_128<S: Simd>(
     }
 }
 
-/// Monarch-2b matrix multiply (`D = 16 * 8 = 128`): `z = P^T @ B2 @ P @ B1(x)`.
+/// Monarch-2b matrix multiply (`D = 12 * 8 = 96`): `z = P^T @ B2 @ P @ B1(x)`.
 #[inline(always)]
 fn monarch_128<S: Simd>(simd: S, x: &[f32; D_MODEL], w: &MonarchWeights, out: &mut [f32; D_MODEL]) {
     let mut ym = [0.0f32; D_MODEL];
@@ -305,23 +294,24 @@ fn monarch_128<S: Simd>(simd: S, x: &[f32; D_MODEL], w: &MonarchWeights, out: &m
         let y_blk = &ym[blk * MONARCH_N..(blk + 1) * MONARCH_N];
         let w_base = blk * MONARCH_N * MONARCH_N;
         let mut a0 = f32x8::splat(simd, 0.0);
-        let mut a1 = f32x8::splat(simd, 0.0);
+        let mut a1 = f32x4::splat(simd, 0.0);
         for (i, &yv) in y_blk.iter().enumerate() {
-            let vy = f32x8::splat(simd, yv);
+            let vy8 = f32x8::splat(simd, yv);
+            let vy4 = f32x4::splat(simd, yv);
             let w_row = &w.b2[w_base + i * MONARCH_N..w_base + (i + 1) * MONARCH_N];
-            a0 = f32x8::from_slice(simd, &w_row[0..8]).mul_add(vy, a0);
-            a1 = f32x8::from_slice(simd, &w_row[8..16]).mul_add(vy, a1);
+            a0 = f32x8::from_slice(simd, &w_row[0..8]).mul_add(vy8, a0);
+            a1 = f32x4::from_slice(simd, &w_row[8..12]).mul_add(vy4, a1);
         }
         let mut z_blk = [0.0f32; MONARCH_N];
         a0.store_slice(&mut z_blk[0..8]);
-        a1.store_slice(&mut z_blk[8..16]);
+        a1.store_slice(&mut z_blk[8..12]);
         for n in 0..MONARCH_N {
             out[n * MONARCH_M + blk] = z_blk[n];
         }
     }
 }
 
-/// One residual MonarchDW block in place on `x` (`[len, 128]`), using `norm_buf` as scratch.
+/// One residual MonarchDW block in place on `x` (`[len, D_MODEL]`), using `norm_buf` as scratch.
 #[inline(always)]
 fn run_monarch_block<S: Simd>(
     simd: S,
@@ -400,7 +390,7 @@ fn run_monarch_block<S: Simd>(
     }
 }
 
-/// Final RMSNorm + AttentivePool: `[Mean(128) | Max(128) | AttentiveMean(128)]`.
+/// Final RMSNorm + AttentivePool: `[Mean(D_MODEL) | Max(D_MODEL) | AttentiveMean(D_MODEL)]`.
 #[inline(always)]
 fn norm_and_attentive_pool<S: Simd>(
     simd: S,

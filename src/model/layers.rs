@@ -49,7 +49,7 @@ fn hash_bigram_bins(prev: u32, cur: u32) -> (usize, usize) {
 }
 
 /// Embed each unit with K=3 token hash + K=2 bigram Engram (with pre-fused gate),
-/// writing `SiLU([emb(24) | engram(24)])` into `dst` (length `units.len() * 48`).
+/// writing `SiLU([emb(16) | engram(16)])` into `dst` (length `units.len() * 32`).
 #[inline(always)]
 pub(crate) fn embed_units_with_engram_simd<S: Simd>(
     simd: S,
