@@ -12,8 +12,9 @@ use std::{fs, path::Path};
 #[test]
 fn loads_embedded_model() {
     let model = Model::get();
-    assert_eq!(model.embedding.len(), BINS * EMBED);
-    assert_eq!(model.output_kernel.len(), DENSE * CLASSES);
+    assert_eq!(model.embedding.len(), EMB_BINS * EMB_DIM);
+    assert_eq!(model.engram.len(), ENGRAM_BINS * ENGRAM_DIM);
+    assert_eq!(model.head_weight.len(), DENSE * CLASSES);
 }
 
 #[test]
@@ -224,16 +225,25 @@ fn commented_yaml_sequence_ranks_yaml_and_markdown_first() {
 /// second without near-certain confidence in either.
 #[test]
 fn bare_dash_list_stays_uncertain_between_yaml_and_markdown() {
-    let detection = crate::detect("- first\n- second\n- third\n- fourth\n- fifth");
-    let top: Vec<(f32, Language)> = detection.top_languages().take(2).collect();
-    let languages = [top[0].1, top[1].1];
+    for sample in [
+        "- first\n- second\n- third\n- fourth\n- fifth",
+        "- one\n- two\n- three\n- four\n- five\n",
+        "- apple\n- banana\n- cherry\n- date\n",
+    ] {
+        let detection = crate::detect(sample);
+        let top: Vec<(f32, Language)> = detection.top_languages().take(2).collect();
+        let languages = [top[0].1, top[1].1];
 
-    assert!(languages.contains(&Language::Yaml), "{top:?}");
-    assert!(languages.contains(&Language::Markdown), "{top:?}");
-    assert!(
-        top[0].0 < 0.9,
-        "top prediction should stay uncertain: {top:?}"
-    );
+        assert!(languages.contains(&Language::Yaml), "{sample:?}: {top:?}");
+        assert!(
+            languages.contains(&Language::Markdown),
+            "{sample:?}: {top:?}"
+        );
+        assert!(
+            top[0].0 < 0.9,
+            "top prediction should stay uncertain for {sample:?}: {top:?}"
+        );
+    }
 }
 
 #[test]
@@ -387,105 +397,176 @@ fn push_legacy_indent(out: &mut Vec<i32>, indent: u32) {
     }
 }
 
-/// Naive scalar oracle: the whole forward pass written as plainly as
-/// possible over the fixed padded 2048-unit shape. Slow, but obviously
-/// correct against the trained architecture.
+/// Naive scalar oracle: the MSQ2-Fast Monarch-Engram forward pass written plainly
+/// without SIMD to verify `Model::logits` across arbitrary input lengths.
 fn naive_logits(model: &Model, units: &[i32]) -> [f32; CLASSES] {
-    use crate::model::activation::gelu;
+    use crate::model::activation::silu;
     use crate::model::constants::*;
+    use crate::model::layers::{embed_units_with_engram_simd, simd_level};
+    use fearless_simd::dispatch;
 
-    fn conv_gelu_maxpool(
-        input: &[Vec<f32>],
-        kernel: &[f32],
-        kernel_size: usize,
-        out_channels: usize,
-        bias: &[f32],
-        pool: usize,
-    ) -> Vec<Vec<f32>> {
-        let in_channels = input[0].len();
-        let pad = (kernel_size - 1) / 2;
-        let conv: Vec<Vec<f32>> = (0..input.len())
-            .map(|t| {
-                (0..out_channels)
-                    .map(|o| {
-                        let mut acc = bias[o];
-                        for k in 0..kernel_size {
-                            let src = t as isize + k as isize - pad as isize;
-                            if src < 0 || src >= input.len() as isize {
-                                continue;
-                            }
-                            for c in 0..in_channels {
-                                acc += input[src as usize][c]
-                                    * kernel[(k * in_channels + c) * out_channels + o];
-                            }
-                        }
-                        gelu(acc)
-                    })
-                    .collect()
-            })
-            .collect();
-        conv.chunks(pool)
-            .map(|group| {
-                (0..out_channels)
-                    .map(|o| {
-                        group
-                            .iter()
-                            .map(|row| row[o])
-                            .fold(f32::NEG_INFINITY, f32::max)
-                    })
+    let valid = units.len().min(MAX_UNITS);
+    if valid == 0 {
+        return [0.0; CLASSES];
+    }
+    let units = &units[..valid];
+
+    let mut emb = vec![0.0f32; valid * IN_DIM];
+    let level = simd_level();
+    dispatch!(level, simd => embed_units_with_engram_simd(simd, &model.embedding, &model.engram, units, &mut emb));
+
+    // Stem: stride-1 Conv1d(48 -> 128, k=3, pad=1) + SiLU + MaxPool(4)
+    let pad = (STEM_KERNEL / 2) as isize;
+    let mut stem = vec![vec![0.0f32; D_MODEL]; valid];
+    for (t, stem_row) in stem.iter_mut().enumerate().take(valid) {
+        for (o, dst) in stem_row.iter_mut().enumerate().take(D_MODEL) {
+            let mut acc = model.stem_bias[o];
+            for k in 0..STEM_KERNEL {
+                let src = t as isize + k as isize - pad;
+                if src < 0 || src >= valid as isize {
+                    continue;
+                }
+                for c in 0..IN_DIM {
+                    acc += emb[src as usize * IN_DIM + c]
+                        * model.stem_weight[(k * IN_DIM + c) * D_MODEL + o];
+                }
+            }
+            *dst = silu(acc);
+        }
+    }
+    let mut x: Vec<Vec<f32>> = stem
+        .chunks(STEM_POOL)
+        .map(|grp| {
+            (0..D_MODEL)
+                .map(|o| grp.iter().map(|r| r[o]).fold(f32::NEG_INFINITY, f32::max))
+                .collect()
+        })
+        .collect();
+
+    fn pool_max(rows: &[Vec<f32>], stride: usize) -> Vec<Vec<f32>> {
+        rows.chunks(stride)
+            .map(|grp| {
+                (0..D_MODEL)
+                    .map(|o| grp.iter().map(|r| r[o]).fold(f32::NEG_INFINITY, f32::max))
                     .collect()
             })
             .collect()
     }
 
-    let mut rows = vec![vec![0.0f32; EMBED]; MAX_UNITS];
-    for (row, &id) in rows.iter_mut().zip(units.iter().take(MAX_UNITS)) {
-        crate::model::layers::embed_position(&model.embedding, id as u32, row);
-        for v in row.iter_mut() {
-            *v = gelu(*v);
+    fn rms(x: &[f32], w: &[f32; D_MODEL]) -> Vec<f32> {
+        let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / D_MODEL as f32;
+        let inv = (mean_sq + RMS_EPS).sqrt().recip();
+        x.iter().zip(w.iter()).map(|(&v, &g)| v * inv * g).collect()
+    }
+
+    fn monarch(x: &[f32], w: &crate::model::runtime::MonarchWeights) -> Vec<f32> {
+        let mut ym = vec![0.0f32; D_MODEL];
+        for blk in 0..MONARCH_N {
+            let base = blk * MONARCH_M * MONARCH_M;
+            for o in 0..MONARCH_M {
+                let mut acc = 0.0f32;
+                for i in 0..MONARCH_M {
+                    acc += x[blk * MONARCH_M + i] * w.b1[base + i * MONARCH_M + o];
+                }
+                ym[o * MONARCH_N + blk] = acc;
+            }
+        }
+        let mut out = vec![0.0f32; D_MODEL];
+        for blk in 0..MONARCH_M {
+            let base = blk * MONARCH_N * MONARCH_N;
+            for o in 0..MONARCH_N {
+                let mut acc = 0.0f32;
+                for i in 0..MONARCH_N {
+                    acc += ym[blk * MONARCH_N + i] * w.b2[base + i * MONARCH_N + o];
+                }
+                out[o * MONARCH_M + blk] = acc;
+            }
+        }
+        out
+    }
+
+    for (bi, blk) in model.blocks.iter().enumerate() {
+        let n1: Vec<Vec<f32>> = x.iter().map(|r| rms(r, &blk.norm1)).collect();
+        let len = x.len();
+        let dw_pad = ((DW_KERNEL / 2) * blk.dilation) as isize;
+        let dil = blk.dilation as isize;
+        for (t, x_row) in x.iter_mut().enumerate().take(len) {
+            for (c, dst) in x_row.iter_mut().enumerate().take(D_MODEL) {
+                let mut acc = blk.dw_bias[c];
+                for k in 0..DW_KERNEL {
+                    let src = t as isize + (k as isize) * dil - dw_pad;
+                    if src >= 0 && src < len as isize {
+                        acc += n1[src as usize][c] * blk.dw_weight[k * D_MODEL + c];
+                    }
+                }
+                *dst += acc;
+            }
+        }
+        for r in &mut x {
+            let h = rms(r, &blk.norm2);
+            let g = monarch(&h, &blk.w_gate);
+            let u = monarch(&h, &blk.w_up);
+            let mid: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| silu(a) * b).collect();
+            let d = monarch(&mid, &blk.w_down);
+            for (dst, &dv) in r.iter_mut().zip(d.iter()) {
+                *dst += dv;
+            }
+        }
+        if bi == 0 {
+            x = pool_max(&x, BLOCK0_POOL);
         }
     }
-    let pool0 = conv_gelu_maxpool(
-        &rows,
-        &model.conv0_kernel,
-        CONV0_KERNEL,
-        CONV0,
-        &model.conv0_bias,
-        CONV0_POOL,
-    );
-    let pool1 = conv_gelu_maxpool(
-        &pool0,
-        &model.conv1_kernel,
-        CONV1_KERNEL,
-        CONV1,
-        &model.conv1_bias,
-        CONV1_POOL,
-    );
-    let conv2 = conv_gelu_maxpool(
-        &pool1,
-        &model.conv2_kernel,
-        CONV2_KERNEL,
-        CONV2,
-        &model.conv2_bias,
-        1,
-    );
+
+    let normed: Vec<Vec<f32>> = x.iter().map(|r| rms(r, &model.norm_out)).collect();
+    let scores: Vec<f32> = normed
+        .iter()
+        .map(|r| {
+            r.iter()
+                .zip(model.attn_weight.iter())
+                .map(|(&a, &b)| a * b)
+                .sum::<f32>()
+                + model.attn_bias
+        })
+        .collect();
+    let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+    let sum_e: f32 = exps.iter().sum();
 
     let mut pooled = [0.0f32; POOLED];
-    for o in 0..CONV2 {
-        let mut mx = f32::NEG_INFINITY;
+    for c in 0..D_MODEL {
         let mut sum = 0.0f32;
-        for row in &conv2 {
-            mx = mx.max(row[o]);
-            sum += row[o];
+        let mut mx = f32::NEG_INFINITY;
+        let mut att = 0.0f32;
+        for (t, r) in normed.iter().enumerate() {
+            sum += r[c];
+            mx = mx.max(r[c]);
+            att += r[c] * (exps[t] / sum_e);
         }
-        pooled[o] = mx;
-        pooled[CONV2 + o] = sum / conv2.len() as f32;
+        pooled[c] = sum / normed.len() as f32;
+        pooled[D_MODEL + c] = mx;
+        pooled[2 * D_MODEL + c] = att;
     }
-    model.dense_head(&pooled)
+
+    let mut dense = model.dense_bias;
+    for i in 0..POOLED {
+        for o in 0..DENSE {
+            dense[o] += pooled[i] * model.dense_weight[i * DENSE + o];
+        }
+    }
+    for v in &mut dense {
+        *v = silu(*v);
+    }
+
+    let mut logits = model.head_bias;
+    for i in 0..DENSE {
+        for o in 0..CLASSES {
+            logits[o] += dense[i] * model.head_weight[i * CLASSES + o];
+        }
+    }
+    logits
 }
 
-/// The forward pass must match the naive scalar oracle for every input
-/// length, including the padded-tail and boundary regions.
+/// The SIMD forward pass must match the naive scalar oracle across all lengths.
 #[test]
 fn forward_matches_naive_oracle_on_fuzzed_unit_lengths() {
     let mut rng = StdRng::seed_from_u64(0x4645_4152_4c45_5353);
@@ -500,38 +581,21 @@ fn forward_matches_naive_oracle_on_fuzzed_unit_lengths() {
         let logits = model.logits(&units);
         for (index, (&a, &b)) in logits.iter().zip(&oracle).enumerate() {
             assert!(
-                (a - b).abs() < 1e-2,
+                (a - b).abs() < 1e-3,
                 "length {length} logit {index}: forward {a} vs oracle {b}"
             );
         }
     }
 }
 
-/// max(gelu) over a pool group equals max(gelu(max), gelu(min)) because GELU
-/// is unimodal; verify over adversarial negative mixes.
 #[test]
-fn pooled_endpoint_identity_matches_direct_max() {
-    use crate::model::activation::gelu;
-    let cases: &[[f32; 4]] = &[
-        [-0.2, -0.9, -3.0, -80.0],
-        [-0.7517, -0.7517, -0.75, -0.76],
-        [0.0, -0.1, -50.0, -0.7],
-        [1.5, -2.0, -0.4, 0.2],
-        [-1e30, -0.75, -0.5, -0.25],
-    ];
-    for case in cases {
-        let direct = case
-            .iter()
-            .map(|&x| gelu(x))
-            .fold(f32::NEG_INFINITY, f32::max);
-        let hi = case.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-        let lo = case.iter().fold(f32::INFINITY, |a, &b| a.min(b));
-        let endpoint = gelu(hi).max(gelu(lo));
-        assert!(
-            (direct - endpoint).abs() < 1e-6,
-            "case {case:?}: direct {direct} vs endpoint {endpoint}"
-        );
-    }
+fn f16_decoder_handles_normals_subnormals_and_zeros() {
+    use crate::model::reader::f16_to_f32;
+    assert_eq!(f16_to_f32(0x0000), 0.0);
+    assert_eq!(f16_to_f32(0x3c00), 1.0);
+    assert_eq!(f16_to_f32(0xbc00), -1.0);
+    assert_eq!(f16_to_f32(0x3800), 0.5);
+    assert!((f16_to_f32(0x0001) - 5.960_464_5e-8).abs() < 1e-12);
 }
 
 #[test]

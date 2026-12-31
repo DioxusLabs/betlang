@@ -1,118 +1,224 @@
 use super::{
-    activation::gelu,
     constants::*,
     embedded::MODEL_BYTES,
-    layers::{dense_forward, embed_position},
-    reader::{read_f32_array, read_int4_dequant, read_ternary_dequant},
-    tokenizer::tokenize,
-    window::TokenWindow,
+    reader::{
+        read_bit2_per_col, read_bit2_with_row_scales, read_f16_array, read_f16_vec, read_f32_array,
+        read_int4_with_row_scales,
+    },
 };
+#[cfg(test)]
+use super::{tokenizer::tokenize, window::TokenWindow};
 use std::sync::OnceLock;
 
 #[derive(Debug)]
+pub(crate) struct MonarchWeights {
+    /// `[MONARCH_N][MONARCH_M_in][MONARCH_M_out]` = `[16][8][8]` (1,024 f32).
+    pub(crate) b1: Box<[f32]>,
+    /// `[MONARCH_M][MONARCH_N_in][MONARCH_N_out]` = `[8][16][16]` (2,048 f32).
+    pub(crate) b2: Box<[f32]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MonarchBlock {
+    pub(crate) dilation: usize,
+    pub(crate) norm1: [f32; D_MODEL],
+    /// Transposed depthwise kernel: `[DW_KERNEL][D_MODEL]`.
+    pub(crate) dw_weight: Box<[f32]>,
+    pub(crate) dw_bias: [f32; D_MODEL],
+    pub(crate) norm2: [f32; D_MODEL],
+    pub(crate) w_gate: MonarchWeights,
+    pub(crate) w_up: MonarchWeights,
+    pub(crate) w_down: MonarchWeights,
+}
+
+#[derive(Debug)]
 pub(crate) struct Model {
-    /// 1024 × 24 dequantized embedding rows.
+    /// `1024 × 24` dequantized 2-bit-plane token embedding rows.
     pub(crate) embedding: Box<[f32]>,
-    /// `[k][in_c][out_c]` — inner kernel row is contiguous over out_channels.
-    /// Retained for the naive test oracle; inference uses the packed copies.
-    #[cfg(test)]
-    pub(crate) conv0_kernel: Box<[f32]>,
-    pub(crate) conv0_bias: [f32; CONV0],
-    #[cfg(test)]
-    pub(crate) conv1_kernel: Box<[f32]>,
-    pub(crate) conv1_bias: [f32; CONV1],
-    #[cfg(test)]
-    pub(crate) conv2_kernel: Box<[f32]>,
-    pub(crate) conv2_bias: [f32; CONV2],
-    /// (POOLED, DENSE) flattened.
-    pub(crate) dense0_kernel: Box<[f32]>,
-    pub(crate) dense0_bias: [f32; DENSE],
-    /// (DENSE, CLASSES) flattened.
-    pub(crate) output_kernel: Box<[f32]>,
-    pub(crate) output_bias: [f32; CLASSES],
-    /// Winograd-transformed conv kernels, packed as `[group][j][in_c][16]`.
-    pub(crate) conv0_wino: Box<[f32]>,
-    pub(crate) conv1_wino: Box<[f32]>,
-    pub(crate) conv2_wino: Box<[f32]>,
-    /// Lazily built forward plan (input-independent tail rows).
-    forward_plan: OnceLock<super::forward::ForwardPlan>,
+    /// `1024 × 24` dequantized 2-bit-plane bigram Engram rows (pre-multiplied by `engram_gate`).
+    pub(crate) engram: Box<[f32]>,
+    /// Stem conv kernel transposed to `[STEM_KERNEL][IN_DIM][D_MODEL]` (`3 × 48 × 128`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) stem_weight: Box<[f32]>,
+    /// Pre-transformed Winograd F(4, 3) stem filters: `[6][IN_DIM][D_MODEL]` (`6 × 48 × 128`).
+    pub(crate) stem_winograd: Box<[f32]>,
+    pub(crate) stem_bias: [f32; D_MODEL],
+    /// Three Depthwise Conv1D + Monarch-2b SwiGLU residual blocks.
+    pub(crate) blocks: [MonarchBlock; NUM_BLOCKS],
+    pub(crate) norm_out: [f32; D_MODEL],
+    pub(crate) attn_weight: [f32; D_MODEL],
+    pub(crate) attn_bias: f32,
+    /// Transposed `[POOLED][DENSE]` (`384 × 96`).
+    pub(crate) dense_weight: Box<[f32]>,
+    pub(crate) dense_bias: [f32; DENSE],
+    /// Transposed `[DENSE][CLASSES]` (`96 × 48`).
+    pub(crate) head_weight: Box<[f32]>,
+    pub(crate) head_bias: [f32; CLASSES],
+}
+
+fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Box<[f32]> {
+    let mut dst = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            dst[c * rows + r] = src[r * cols + c];
+        }
+    }
+    dst.into_boxed_slice()
+}
+
+/// Precompute 1D Winograd F(4, 3) filter transform `U = G g` for all `(c, o)`.
+/// Layout: `[6][D_MODEL / 24][IN_DIM][24]` — packed into contiguous 3 KB (`32 × 24`) blocks
+/// for the 4×24 AVX2 GEMM micro-kernel.
+fn transform_stem_winograd(stem_weight: &[f32]) -> Box<[f32]> {
+    const BLK: usize = 24;
+    let num_blks = D_MODEL / BLK;
+    let stride = IN_DIM * D_MODEL;
+    let blk_stride = IN_DIM * BLK;
+    let plane_stride = num_blks * blk_stride;
+    let mut u = vec![0.0f32; 6 * plane_stride];
+    for c in 0..IN_DIM {
+        for o in 0..D_MODEL {
+            let idx = c * D_MODEL + o;
+            let g0 = stem_weight[idx];
+            let g1 = stem_weight[stride + idx];
+            let g2 = stem_weight[2 * stride + idx];
+            let g0_p_g2 = g0 + g2;
+            let g0_p_4g2 = g0 + 4.0 * g2;
+            let two_g1 = 2.0 * g1;
+            let ob = o / BLK;
+            let ol = o % BLK;
+            let dst = ob * blk_stride + c * BLK + ol;
+            u[dst] = 0.25 * g0;
+            u[plane_stride + dst] = (-1.0 / 6.0) * (g0_p_g2 + g1);
+            u[2 * plane_stride + dst] = (-1.0 / 6.0) * (g0_p_g2 - g1);
+            u[3 * plane_stride + dst] = (1.0 / 24.0) * (g0_p_4g2 + two_g1);
+            u[4 * plane_stride + dst] = (1.0 / 24.0) * (g0_p_4g2 - two_g1);
+            u[5 * plane_stride + dst] = g2;
+        }
+    }
+    u.into_boxed_slice()
+}
+
+fn read_monarch(cur: &mut usize) -> MonarchWeights {
+    let s1 = read_f16_vec(cur, MONARCH_N * MONARCH_M);
+    let raw_b1 = read_bit2_with_row_scales(cur, MONARCH_N * MONARCH_M, MONARCH_M, &s1);
+    let mut b1 = vec![0.0f32; MONARCH_N * MONARCH_M * MONARCH_M];
+    for blk in 0..MONARCH_N {
+        let base = blk * MONARCH_M * MONARCH_M;
+        for o in 0..MONARCH_M {
+            for i in 0..MONARCH_M {
+                b1[base + i * MONARCH_M + o] = raw_b1[base + o * MONARCH_M + i];
+            }
+        }
+    }
+
+    let s2 = read_f16_vec(cur, MONARCH_M * MONARCH_N);
+    let raw_b2 = read_bit2_with_row_scales(cur, MONARCH_M * MONARCH_N, MONARCH_N, &s2);
+    let mut b2 = vec![0.0f32; MONARCH_M * MONARCH_N * MONARCH_N];
+    for blk in 0..MONARCH_M {
+        let base = blk * MONARCH_N * MONARCH_N;
+        for o in 0..MONARCH_N {
+            for i in 0..MONARCH_N {
+                b2[base + i * MONARCH_N + o] = raw_b2[base + o * MONARCH_N + i];
+            }
+        }
+    }
+
+    MonarchWeights {
+        b1: b1.into_boxed_slice(),
+        b2: b2.into_boxed_slice(),
+    }
 }
 
 impl Model {
     fn load() -> Self {
-        debug_assert!(MODEL_BYTES.starts_with(&MODEL_MAGIC), "bad MSQ1 magic");
+        assert!(MODEL_BYTES.starts_with(&MODEL_MAGIC), "bad MSQ2 magic");
         let mut cur = MODEL_MAGIC.len();
-        let scales = read_f32_array::<SCALE_COUNT>(&mut cur);
 
-        // q_hash_embedding: weights [(1024, 24)] int4
-        let embedding = read_int4_dequant(&mut cur, BINS * EMBED, scales[0]);
+        // 1. Token embedding [1024, 24]
+        let embedding = read_bit2_per_col(&mut cur, EMB_BINS, EMB_DIM);
 
-        // q_conv_0: weights [(7, 24, 64)] ternary, bias [(64,)] f32
-        let conv0_kernel = read_ternary_dequant(&mut cur, CONV0_KERNEL * EMBED * CONV0, scales[1]);
-        let conv0_bias = read_f32_array::<CONV0>(&mut cur);
+        // 2. Bigram Engram [1024, 24] + pre-fused gate [24]
+        let mut engram = read_bit2_per_col(&mut cur, ENGRAM_BINS, ENGRAM_DIM);
+        let engram_gate = read_f16_array::<ENGRAM_DIM>(&mut cur);
+        for row in engram.as_chunks_mut::<ENGRAM_DIM>().0 {
+            for (v, &g) in row.iter_mut().zip(engram_gate.iter()) {
+                *v *= g;
+            }
+        }
 
-        // q_conv_1: weights [(5, 64, 128)] ternary, bias [(128,)] f32
-        let conv1_kernel = read_ternary_dequant(&mut cur, CONV1_KERNEL * CONV0 * CONV1, scales[2]);
-        let conv1_bias = read_f32_array::<CONV1>(&mut cur);
+        // 3. Stem Conv [128, 48, 3] -> transpose to [3, 48, 128] + Winograd F(4, 3) [6, 48, 128]
+        let stem_scales = read_f16_vec(&mut cur, D_MODEL);
+        let stem_bias = read_f16_array::<D_MODEL>(&mut cur);
+        let stem_raw =
+            read_bit2_with_row_scales(&mut cur, D_MODEL, IN_DIM * STEM_KERNEL, &stem_scales);
+        let mut stem_weight = vec![0.0f32; STEM_KERNEL * IN_DIM * D_MODEL];
+        for o in 0..D_MODEL {
+            for c in 0..IN_DIM {
+                for k in 0..STEM_KERNEL {
+                    stem_weight[(k * IN_DIM + c) * D_MODEL + o] =
+                        stem_raw[(o * IN_DIM + c) * STEM_KERNEL + k];
+                }
+            }
+        }
+        let stem_winograd = transform_stem_winograd(&stem_weight);
 
-        // q_conv_2: weights [(3, 128, 128)] ternary, bias [(128,)] f32
-        let conv2_kernel = read_ternary_dequant(&mut cur, CONV2_KERNEL * CONV1 * CONV2, scales[3]);
-        let conv2_bias = read_f32_array::<CONV2>(&mut cur);
+        // 4. Three MonarchDW blocks
+        let blocks = std::array::from_fn(|idx| {
+            let norm1 = read_f16_array::<D_MODEL>(&mut cur);
+            let dw_scales = read_f16_vec(&mut cur, D_MODEL);
+            let dw_bias = read_f16_array::<D_MODEL>(&mut cur);
+            let dw_raw = read_int4_with_row_scales(&mut cur, D_MODEL, DW_KERNEL, &dw_scales);
+            let dw_weight = transpose_2d(&dw_raw, D_MODEL, DW_KERNEL);
+            let norm2 = read_f16_array::<D_MODEL>(&mut cur);
+            let w_gate = read_monarch(&mut cur);
+            let w_up = read_monarch(&mut cur);
+            let w_down = read_monarch(&mut cur);
+            MonarchBlock {
+                dilation: BLOCK_DILATIONS[idx],
+                norm1,
+                dw_weight,
+                dw_bias,
+                norm2,
+                w_gate,
+                w_up,
+                w_down,
+            }
+        });
 
-        // q_dense_0: weights [(256, 96)] ternary, bias [(96,)] f32
-        let dense0_kernel = read_ternary_dequant(&mut cur, POOLED * DENSE, scales[4]);
-        let dense0_bias = read_f32_array::<DENSE>(&mut cur);
+        // 5. Final norm + attentive pooling
+        let norm_out = read_f16_array::<D_MODEL>(&mut cur);
+        let attn_weight = read_f16_array::<D_MODEL>(&mut cur);
+        let attn_bias = read_f16_array::<1>(&mut cur)[0];
 
-        // q_output: weights [(96, 48)] int4, bias [(48,)] f32
-        let output_kernel = read_int4_dequant(&mut cur, DENSE * CLASSES, scales[5]);
-        let output_bias = read_f32_array::<CLASSES>(&mut cur);
+        // 6. Dense [96, 384] -> [384, 96]
+        let dense_scales = read_f16_vec(&mut cur, DENSE);
+        let dense_bias = read_f16_array::<DENSE>(&mut cur);
+        let dense_raw = read_bit2_with_row_scales(&mut cur, DENSE, POOLED, &dense_scales);
+        let dense_weight = transpose_2d(&dense_raw, DENSE, POOLED);
 
-        debug_assert_eq!(cur, MODEL_BYTES.len(), "unexpected model payload length");
+        // 7. Output head [48, 96] -> [96, 48]
+        let head_scales = read_f16_vec(&mut cur, CLASSES);
+        let head_bias = read_f32_array::<CLASSES>(&mut cur);
+        let head_raw = read_int4_with_row_scales(&mut cur, CLASSES, DENSE, &head_scales);
+        let head_weight = transpose_2d(&head_raw, CLASSES, DENSE);
 
-        let conv0_wino = super::forward::pack_wino_kernel(
-            &conv0_kernel,
-            CONV0_KERNEL,
-            EMBED,
-            CONV0,
-            super::wino::W0_G.as_flattened(),
-            super::wino::W0_POINTS,
-        );
-        let conv1_wino = super::forward::pack_wino_kernel(
-            &conv1_kernel,
-            CONV1_KERNEL,
-            CONV0,
-            CONV1,
-            super::wino::W1_G.as_flattened(),
-            super::wino::W1_POINTS,
-        );
-        let conv2_wino = super::forward::pack_wino_kernel(
-            &conv2_kernel,
-            CONV2_KERNEL,
-            CONV1,
-            CONV2,
-            super::wino::W2_G.as_flattened(),
-            super::wino::W2_POINTS,
-        );
+        assert_eq!(cur, MODEL_BYTES.len(), "unexpected MSQ2 payload length");
 
         Self {
             embedding,
-            #[cfg(test)]
-            conv0_kernel,
-            conv0_bias,
-            #[cfg(test)]
-            conv1_kernel,
-            conv1_bias,
-            #[cfg(test)]
-            conv2_kernel,
-            conv2_bias,
-            dense0_kernel,
-            dense0_bias,
-            output_kernel,
-            output_bias,
-            conv0_wino,
-            conv1_wino,
-            conv2_wino,
-            forward_plan: OnceLock::new(),
+            engram,
+            stem_weight: stem_weight.into_boxed_slice(),
+            stem_winograd,
+            stem_bias,
+            blocks,
+            norm_out,
+            attn_weight,
+            attn_bias,
+            dense_weight,
+            dense_bias,
+            head_weight,
+            head_bias,
         }
     }
 
@@ -121,45 +227,8 @@ impl Model {
         MODEL.get_or_init(Self::load)
     }
 
-    pub(crate) fn forward_plan(&self) -> &super::forward::ForwardPlan {
-        self.forward_plan
-            .get_or_init(|| super::forward::ForwardPlan::new(self))
-    }
-
-    /// Embed each unit id (pre-activation), writing rows of `EMBED` into `dst`.
-    pub(crate) fn embed_units(&self, units: &[i32], dst: &mut [f32]) {
-        let (rows, remainder) = dst.as_chunks_mut::<EMBED>();
-        debug_assert!(remainder.is_empty());
-        debug_assert_eq!(rows.len(), units.len());
-        for (&id, dst) in units.iter().zip(rows.iter_mut()) {
-            debug_assert!(id >= 0);
-            embed_position(&self.embedding, id as u32, dst);
-        }
-    }
-
-    /// Dense head: `pooled -> GELU(dense0) -> output logits`.
-    pub(crate) fn dense_head(&self, pooled: &[f32; POOLED]) -> [f32; CLASSES] {
-        let mut dense0_out = [0.0f32; DENSE];
-        dense_forward(
-            pooled,
-            &self.dense0_kernel,
-            &self.dense0_bias,
-            &mut dense0_out,
-        );
-        for v in &mut dense0_out {
-            *v = gelu(*v);
-        }
-        let mut logits = [0.0f32; CLASSES];
-        dense_forward(
-            &dense0_out,
-            &self.output_kernel,
-            &self.output_bias,
-            &mut logits,
-        );
-        logits
-    }
-
-    pub(crate) fn tokenize_units(&self, window: &TokenWindow) -> Vec<i32> {
+    #[cfg(test)]
+    pub(crate) fn tokenize_units(&self, window: &TokenWindow<'_>) -> Vec<i32> {
         tokenize(window)
     }
 }

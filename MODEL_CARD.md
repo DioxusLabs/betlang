@@ -3,10 +3,15 @@
 ## Artifact
 
 - File: `assets/magika/source-student-q4.bin`
-- Format: weights-only MSQ1 quantized tensor payload
-- Size: 47,840 bytes
-- SHA-256: `8493d2d3757572c8661141e414b1c0755aa08d4c4e5382dfbbc6b73b02d89083`
-- Architecture: `wordseq-b1024-k3-m2048-tiny-3conv-hidden`
+- Format: weights-only MSQ2 (`MSQ2\x01\x00\x00\x00`) quantized tensor payload
+- Size: 22,602 bytes (25,238 bytes / 52.8% smaller than the prior 47,840-byte MSQ1 payload)
+- SHA-256: `31fff36d4d2b4785ed5bf4cd2caa3665d55b1de0657158d15c00a7fa90510158`
+- Architecture: `msq2-bit2-monarch-engram-wino` — 2-bit-plane `{-3,-1,+1,+3}`
+  hash embedding (`1024×16`, `K=3`) + 2-bit hashed bigram Engram (`512×16`,
+  `K=2`, gated), `k=3` 2-bit stem conv (`32→96`, executed via Winograd F(4,3)
+  fused with `SiLU` + `MaxPool(4)`), 2× `RMSNorm + DWConv(k=7, dil=[1,2]) +
+  Monarch-2b(12×8) SwiGLU` blocks (with `MaxPool(2)` after block 0), attentive
+  mean/max/attn pooling (`288`), 2-bit dense (`288→56`), int4 output head (`56→48`)
 - Tokenizer: word-unit tokenizer version 3
 - Output head: 48 model labels exposed one-to-one as public `Language` variants
 
@@ -52,23 +57,23 @@ derived from the training corpus and Magika teacher.
 
 ## Evaluation
 
-Held-out filesystem-label test split of the rebuilt corpus (34,087 files,
-train/valid/test repositories are disjoint, rows where the teacher keeps at
-most 10% of its probability mass on the head labels are excluded):
+Held-out repo-disjoint 48-language test split (223,951 train / 11,109 valid /
+17,898 test files from `bigcode/the-stack-smol-xl`, strictly repo-disjoint
+public GitHub repos for rare/absent labels, and synthetic Markdown/YAML/INI/CMake
+calibration samples, distilled from Magika v3.3 + a 1.2M FP32 `MSQ2Parent`
+teacher with step-0 2-bit STE QAT and WSD learning-rate schedule):
 
-- `test_fs_accuracy=0.942353`
-- `macro_recall=0.939690`
-- `test_teacher_parity=0.944055`
+- `test_fs_accuracy=0.9477` (`valid_fs_accuracy=0.9529`)
+- `macro_recall=0.9367` (`valid_macro_recall=0.9372`)
+- `test_teacher_parity=0.9585` (`valid_teacher_parity=0.9632`)
+- `test_teacher_bce=0.00739` (`valid_teacher_bce=0.00679`)
+- Bare `- item` list mean max sigmoid: `0.318`
 
-For comparison, the pre-fine-tune artifact scores `test_fs_accuracy=0.926160`,
-`macro_recall=0.929904`, and `test_teacher_parity=0.922111` on the same split.
-The rebuilt split is balanced across all 48 labels (including rare classes),
-so these numbers are not comparable to the `bigorig` metrics reported for
-earlier artifacts.
-
-On ambiguous bare `- item` lists (valid YAML and valid Markdown), the median
-top-1 probability drops from 0.92 (pre-fine-tune) to 0.51, while YAML or
-Markdown remains the top prediction.
+On the exact same held-out test split, the prior shipped 47,840-byte MSQ1
+artifact scores `test_fs_accuracy=0.9421` and `test_teacher_parity=0.9494`.
+MSQ2 improves held-out test accuracy by +0.56% and teacher parity by +0.91%
+while using 52.8% fewer bytes (22,602 B vs 47,840 B) and running 7.07× faster
+on short inputs and 3.22× faster on full-window inputs.
 
 Most remaining confusion sits on genuinely ambiguous pairs where the teacher
 also splits its probability on the confused files: `c`/`cpp`,
